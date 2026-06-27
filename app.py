@@ -3,11 +3,128 @@ import feedparser
 from datetime import datetime
 from streamlit_gsheets import GSheetsConnection
 from gspread.exceptions import WorksheetNotFound
+import html
 import requests
 import re
 import pandas as pd
 
 st.set_page_config(page_title="Noise-less YouTube", layout="wide")
+
+VIDEOS_WS = "videos"
+STATUS_WATCH_LATER = "watch_later"
+STATUS_WATCHED = "watched"
+VIDEO_STATE_COLUMNS = ["video_id", "status", "title", "link", "author", "updated_at"]
+
+COMPACT_UI_CSS = """
+<style>
+.block-container {
+    padding-top: 0.75rem;
+    padding-bottom: 0.5rem;
+    padding-left: max(0.5rem, env(safe-area-inset-left));
+    padding-right: max(0.5rem, env(safe-area-inset-right));
+    max-width: 100%;
+}
+h1 {
+    font-size: 1.2rem !important;
+    font-weight: 700 !important;
+    margin-bottom: 0.35rem !important;
+    padding-bottom: 0 !important;
+}
+[data-testid="stTabs"] [data-baseweb="tab-list"] {
+    gap: 0.25rem;
+}
+[data-testid="stTabs"] [data-baseweb="tab"] {
+    padding: 0.35rem 0.5rem;
+    font-size: 0.82rem;
+}
+[data-testid="stCaptionContainer"] p {
+    font-size: 0.75rem;
+    margin-bottom: 0.25rem;
+}
+[data-testid="stVerticalBlock"] > div {
+    gap: 0.2rem;
+}
+[data-testid="stMarkdownContainer"] p,
+[data-testid="stMarkdownContainer"] div {
+    margin-bottom: 0;
+}
+.video-card {
+    margin: 0;
+    padding: 6px 0;
+    border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+}
+.video-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    text-decoration: none;
+    color: inherit;
+}
+.video-row:hover .video-title {
+    color: #065fd4;
+}
+.video-thumb-wrap {
+    flex: 0 0 112px;
+    width: 112px;
+}
+.video-thumb {
+    display: block;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+    border-radius: 6px;
+    background: #ececec;
+}
+.video-meta {
+    flex: 1;
+    min-width: 0;
+    padding-top: 1px;
+}
+.video-title {
+    margin: 0 0 3px 0;
+    font-size: 0.84rem;
+    font-weight: 600;
+    line-height: 1.25;
+    color: #0f0f0f;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+.video-sub {
+    margin: 0;
+    font-size: 0.72rem;
+    line-height: 1.2;
+    color: #606060;
+}
+div[data-testid="column"] .stButton > button {
+    min-height: 1.55rem;
+    padding: 0.1rem 0.35rem;
+    font-size: 0.68rem;
+    line-height: 1.1;
+    border-radius: 999px;
+}
+@media (max-width: 480px) {
+    .video-thumb-wrap {
+        flex-basis: 104px;
+        width: 104px;
+    }
+    .video-title {
+        font-size: 0.8rem;
+    }
+    .video-sub {
+        font-size: 0.68rem;
+    }
+}
+</style>
+"""
+
+
+def inject_compact_ui_styles() -> None:
+    st.markdown(COMPACT_UI_CSS, unsafe_allow_html=True)
+
+
+inject_compact_ui_styles()
 st.title("📺 自分だけの静かなタイムライン")
 
 VIDEOS_WS = "videos"
@@ -74,6 +191,40 @@ def remove_video_status(conn, states_df: pd.DataFrame, video_id: str) -> None:
     conn.update(data=states_df, worksheet=VIDEOS_WS)
 
 
+def format_published(published) -> str:
+    if not published:
+        return ""
+    return datetime(*published[:6]).strftime("%Y/%m/%d %H:%M")
+
+
+def render_video_card_html(video: dict) -> None:
+    title = html.escape(video["title"])
+    author = html.escape(video["author"])
+    link = html.escape(video["link"], quote=True)
+    thumb_url = video.get("thumbnail") or f"https://i.ytimg.com/vi/{video['video_id']}/hqdefault.jpg"
+    thumb_url = html.escape(thumb_url, quote=True)
+
+    pub_time = format_published(video.get("published"))
+    subtitle = f"{author} · {pub_time}" if pub_time else author
+
+    st.markdown(
+        f"""
+        <div class="video-card">
+            <a class="video-row" href="{link}" target="_blank" rel="noopener noreferrer">
+                <div class="video-thumb-wrap">
+                    <img class="video-thumb" src="{thumb_url}" alt="" loading="lazy">
+                </div>
+                <div class="video-meta">
+                    <p class="video-title">{title}</p>
+                    <p class="video-sub">{subtitle}</p>
+                </div>
+            </a>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def render_video_card(
     video: dict,
     *,
@@ -82,33 +233,32 @@ def render_video_card(
     show_watched_btn: bool = True,
     show_remove_btn: bool = False,
 ) -> None:
-    col_thumb, col_body, col_actions = st.columns([1, 4, 1])
+    render_video_card_html(video)
 
-    with col_thumb:
-        if video.get("thumbnail"):
-            st.image(video["thumbnail"], width="stretch")
+    actions = []
+    if show_watch_later_btn:
+        actions.append(("wl", "あとで見る", STATUS_WATCH_LATER))
+    if show_watched_btn:
+        actions.append(("wd", "視聴済み", STATUS_WATCHED))
+    if show_remove_btn:
+        actions.append(("rm", "解除", None))
 
-    with col_body:
-        st.markdown(f"### [{video['title']}]({video['link']})")
-        if video.get("published"):
-            pub_time = datetime(*video["published"][:6]).strftime("%Y/%m/%d %H:%M")
-            st.caption(f"👁️ {video['author']} | 📅 {pub_time}")
-        else:
-            st.caption(f"👁️ {video['author']}")
+    if not actions:
+        return
 
-    with col_actions:
+    _, btn_area = st.columns([1.05, 2.45], gap="small")
+    with btn_area:
+        btn_cols = st.columns(len(actions), gap="small")
         vid = video["video_id"]
-        if show_watch_later_btn and st.button("あとで見る", key=f"{prefix}_wl_{vid}"):
-            set_video_status(conn, video_states, video, STATUS_WATCH_LATER)
-            st.rerun()
-        if show_watched_btn and st.button("視聴済み", key=f"{prefix}_wd_{vid}"):
-            set_video_status(conn, video_states, video, STATUS_WATCHED)
-            st.rerun()
-        if show_remove_btn and st.button("解除", key=f"{prefix}_rm_{vid}"):
-            remove_video_status(conn, video_states, vid)
-            st.rerun()
 
-    st.markdown("---")
+        for col, (action_key, label, status) in zip(btn_cols, actions):
+            with col:
+                if st.button(label, key=f"{prefix}_{action_key}_{vid}"):
+                    if status is None:
+                        remove_video_status(conn, video_states, vid)
+                    else:
+                        set_video_status(conn, video_states, video, status)
+                    st.rerun()
 
 
 # Googleスプレッドシートへのコネクションを確立
