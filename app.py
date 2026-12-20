@@ -8,10 +8,15 @@ import requests
 import re
 import pandas as pd
 from concurrent.futures import ThreadPoolExecutor
-from time import monotonic
+from collections import OrderedDict
+from threading import Lock
+from time import monotonic, sleep
+from random import uniform
 
 RSS_CACHE_SECONDS = 600
-RSS_MAX_WORKERS = 8
+RSS_MAX_WORKERS = 4
+RSS_FAILURE_CACHE_SECONDS = 60
+RSS_CACHE_MAX_ENTRIES = 512
 SHEET_CACHE_SECONDS = 60
 CHANNEL_COLUMNS = ["name", "id"]
 
@@ -156,46 +161,164 @@ def remove_video_status(conn, video_id: str) -> None:
     save_sheet_snapshot(conn, VIDEOS_WS, states_df)
 
 
-def fetch_channel_feed(channel_id: str, exclude_shorts: bool) -> dict:
-    """ワーカースレッド内では Streamlit やスプレッドシートを操作しない。"""
-    try:
-        response = requests.get(channel_rss_url(channel_id, exclude_shorts), timeout=(3.05, 10))
-        response.raise_for_status()
-        feed = feedparser.parse(response.content)
-        title = feed.feed.get("title", "")
-        if not title and not feed.entries:
-            raise ValueError("RSSの内容を確認できません")
-        videos = []
-        for entry in feed.entries:
-            link = entry.get("link", "")
-            video_id = extract_video_id(link)
-            if not video_id:
-                continue
-            thumbnails = entry.get("media_thumbnail") or []
-            videos.append({
-                "video_id": video_id,
-                "title": entry.get("title", ""),
-                "link": link,
-                "author": entry.get("author", title),
-                "published": entry.get("published_parsed"),
-                "thumbnail": thumbnails[0].get("url") if thumbnails else None,
-            })
-        return {"title": title, "videos": videos, "error": False}
-    except Exception:
-        return {"title": "", "videos": [], "error": True}
+def valid_channel_name(value) -> str:
+    """プレイリスト名や未取得のプレースホルダーを正式名称として保存しない。"""
+    if not isinstance(value, str):
+        return ""
+    name = value.strip()
+    if name.casefold() in {"", "videos", "uploads", "動画", "アップロード",
+                          "新規追加チャンネル", "nan", "none"}:
+        return ""
+    return name
 
 
-@st.cache_data(ttl=RSS_CACHE_SECONDS, max_entries=128, show_spinner=False)
-def fetch_feed_batch(channel_ids: tuple[str, ...], exclude_shorts: bool) -> dict:
-    """チャンネル集合・Shorts設定単位で取得結果を10分間キャッシュ。"""
+def fetch_rss(channel_id: str, exclude_shorts: bool) -> dict:
+    """一時的な通信障害のみ1回再試行。失敗理由は安全な短い文言で返す。"""
+    url = channel_rss_url(channel_id, exclude_shorts)
+    error_detail = ""
+    for attempt in range(2):
+        retryable = False
+        delay = 1.0
+        try:
+            response = requests.get(url, timeout=(3.05, 10))
+            response.raise_for_status()
+            feed = feedparser.parse(response.content)
+            # HTMLのエラーページ等を空の正常なフィードとして扱わない。
+            if not feed.get("version") or (feed.get("bozo") and not feed.entries):
+                raise ValueError("RSS形式が不正")
+            feed_title = feed.feed.get("title", "")
+            # UULFのtitleはチャンネル名ではなくVideosなどになり得る。
+            candidates = [entry.get("author") for entry in feed.entries] + [
+                feed.feed.get("author")
+            ]
+            if not exclude_shorts:
+                candidates.insert(0, feed_title)
+            title = next((name for value in candidates
+                          if (name := valid_channel_name(value))), "")
+            videos = []
+            for entry in feed.entries:
+                link = entry.get("link") or ""
+                video_id = extract_video_id(link)
+                if not video_id:
+                    continue
+                thumbnails = entry.get("media_thumbnail") or []
+                videos.append({
+                    "video_id": video_id,
+                    "title": entry.get("title", ""),
+                    "link": link,
+                    "author": valid_channel_name(entry.get("author")) or title,
+                    "published": entry.get("published_parsed"),
+                    "thumbnail": thumbnails[0].get("url") if thumbnails else None,
+                })
+            # エントリは存在するのに動画を一件も解釈できない場合は前回分を保護。
+            if feed.entries and not videos:
+                raise ValueError("動画情報を解析できません")
+            return {"title": title, "videos": videos, "error": False, "detail": ""}
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            error_detail = f"HTTP {status}" if status is not None else "HTTPエラー"
+            retryable = status in (408, 429) or (status is not None and 500 <= status < 600)
+            # 長いRetry-Afterは無視して再試行せず、次回の更新に委ねる。
+            retry_after = exc.response.headers.get("Retry-After") if exc.response is not None else None
+            if retry_after:
+                try:
+                    delay = max(delay, float(retry_after))
+                    if delay > 3:
+                        retryable = False
+                except ValueError:
+                    retryable = False
+        except requests.exceptions.Timeout:
+            error_detail = "通信タイムアウト"
+            retryable = True
+        except requests.exceptions.ConnectionError:
+            error_detail = "接続エラー"
+            retryable = True
+        except requests.exceptions.RequestException:
+            error_detail = "通信エラー"
+        except ValueError:
+            error_detail = "RSS解析エラー"
+        except Exception:
+            error_detail = "動画情報の処理エラー"
+        if attempt == 0 and retryable:
+            sleep(delay + uniform(0, 0.4))
+        else:
+            break
+    return {"title": "", "videos": [], "error": True, "detail": error_detail}
+
+
+def fetch_channel_feed(channel_id: str, exclude_shorts: bool, resolve_name: bool) -> dict:
+    """必要な場合だけ通常のRSSで名前を補完。動画のShorts設定は変えない。"""
+    result = fetch_rss(channel_id, exclude_shorts)
+    if exclude_shorts and resolve_name and not result["title"]:
+        # 429・5xxなどの一時的な障害中は追加アクセスを避ける。
+        detail = result["detail"]
+        if not result["error"] or detail == "HTTP 404":
+            normal_feed = fetch_rss(channel_id, False)
+            if not normal_feed["error"]:
+                result["title"] = normal_feed["title"]
+    if result["title"]:
+        for video in result["videos"]:
+            if not video["author"]:
+                video["author"] = result["title"]
+    return result
+
+
+@st.cache_resource
+def rss_cache_store():
+    """公開RSSのみをプロセス内に保持。再起動時には失われる。"""
+    return OrderedDict(), Lock()
+
+
+def fetch_feed_batch(channel_ids: tuple[str, ...], exclude_shorts: bool,
+                     *, force: bool = False, name_lookup_ids=()) -> dict:
+    """成功は10分、失敗は1分待機。更新に失敗しても最終成功データを残す。"""
     if not channel_ids:
         return {}
-    with ThreadPoolExecutor(max_workers=min(RSS_MAX_WORKERS, len(channel_ids))) as executor:
-        feeds = executor.map(
-            lambda channel_id: fetch_channel_feed(channel_id, exclude_shorts),
-            channel_ids,
-        )
-        return dict(zip(channel_ids, feeds))
+    cache, lock = rss_cache_store()
+    name_lookup_ids = set(name_lookup_ids)
+    # セッションをまたいだ同時更新による重複取得を防ぐ。
+    with lock:
+        now = monotonic()
+        targets = []
+        for channel_id in channel_ids:
+            key = (channel_id, exclude_shorts)
+            saved = cache.get(key)
+            if saved is None or force or now - saved["checked_at"] >= (
+                RSS_FAILURE_CACHE_SECONDS if saved["error"] else RSS_CACHE_SECONDS
+            ):
+                targets.append(channel_id)
+        if targets:
+            with ThreadPoolExecutor(max_workers=min(RSS_MAX_WORKERS, len(targets))) as executor:
+                results = executor.map(
+                    lambda cid: fetch_channel_feed(cid, exclude_shorts, cid in name_lookup_ids),
+                    targets,
+                )
+                for channel_id, result in zip(targets, results):
+                    key = (channel_id, exclude_shorts)
+                    old = cache.get(key, {})
+                    cache[key] = {
+                        "checked_at": monotonic(),
+                        "success": old.get("success") if result["error"] else result,
+                        "title": result["title"] or old.get("title", ""),
+                        "error": result["error"],
+                        "detail": result["detail"],
+                    }
+        feeds = {}
+        for channel_id in channel_ids:
+            key = (channel_id, exclude_shorts)
+            saved = cache[key]
+            success = saved["success"]
+            feeds[channel_id] = {
+                "title": saved["title"],
+                "videos": success["videos"] if success is not None else [],
+                "error": saved["error"],
+                "detail": saved["detail"],
+                "using_stale": saved["error"] and success is not None,
+            }
+            cache.move_to_end(key)
+        while len(cache) > RSS_CACHE_MAX_ENTRIES:
+            cache.popitem(last=False)
+        return feeds
 
 
 def format_published(published) -> str:
@@ -345,22 +468,32 @@ with st.sidebar:
 # 2. タイムラインの取得と結合
 all_videos = []
 channel_ids = tuple(sorted(set(df["id"].dropna().astype(str))))
-if manual_refresh:
-    fetch_feed_batch.clear(channel_ids, exclude_shorts)
+name_lookup_ids = {
+    str(row["id"]) for _, row in df.iterrows()
+    if not valid_channel_name(row["name"])
+}
 with st.spinner("動画を取得中…"):
-    feeds = fetch_feed_batch(channel_ids, exclude_shorts)
+    feeds = fetch_feed_batch(channel_ids, exclude_shorts,
+                             force=manual_refresh, name_lookup_ids=name_lookup_ids)
 
 failed_channels = []
 pending_names = {}
 for _, row in df.iterrows():
     channel_id = str(row["id"])
     feed = feeds.get(channel_id)
-    if feed is None or feed["error"]:
-        failed_channels.append(str(row["name"]))
+    if feed is None:
+        failed_channels.append((str(row["name"]), channel_id, "チャンネルID未取得", False))
         continue
-    if row["name"] == "新規追加チャンネル" and feed["title"]:
+    name = valid_channel_name(row["name"]) or feed["title"] or str(row["name"])
+    if feed["error"]:
+        failed_channels.append((name, channel_id, feed["detail"], feed["using_stale"]))
+    if not valid_channel_name(row["name"]) and valid_channel_name(feed["title"]):
         pending_names[channel_id] = feed["title"]
-    all_videos.extend(feed["videos"])
+    # キャッシュ内の辞書を直接変更しない。取得元に投稿者名がなければ既知の名称を表示。
+    all_videos.extend(
+        {**video, "author": video["author"] or name}
+        for video in feed["videos"]
+    )
 
 # 新規チャンネルの名称更新は、全件まとめて最大1回の書き込み。
 if pending_names:
@@ -368,7 +501,7 @@ if pending_names:
         latest = load_sheet_snapshot(conn, None, CHANNEL_COLUMNS, force=True)
         changed = False
         for i, row in latest.iterrows():
-            if row["name"] == "新規追加チャンネル" and str(row["id"]) in pending_names:
+            if not valid_channel_name(row["name"]) and str(row["id"]) in pending_names:
                 latest.at[i, "name"] = pending_names[str(row["id"])]
                 changed = True
         if changed:
@@ -380,7 +513,15 @@ if pending_names:
             st.rerun()
 
 if failed_channels:
-    st.warning(f"{len(failed_channels)}件のチャンネルを取得できませんでした。「更新」で再試行できます。")
+    stale_count = sum(item[3] for item in failed_channels)
+    message = f"{len(failed_channels)}件のチャンネルの更新に失敗しました。"
+    if stale_count:
+        message += f" うち{stale_count}件は前回取得分を表示しています。"
+    st.warning(message + "「更新」で再試行できます。")
+    with st.expander("更新エラーの詳細"):
+        for name, channel_id, detail, stale in failed_channels:
+            suffix = " · 前回分を表示中" if stale else " · 未取得"
+            st.caption(f"{name}（{channel_id}）：{detail}{suffix}")
 
 timeline_videos = [
     v for v in all_videos
@@ -436,4 +577,5 @@ else:
                     show_watch_later_btn=False,
                     show_remove_btn=True,
                 )
+
 
