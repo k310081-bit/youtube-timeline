@@ -24,32 +24,28 @@ VIDEO_STATE_COLUMNS = ["video_id", "status", "title", "link", "author", "updated
 
 COMPACT_UI_CSS = """
 <style>
-.block-container {max-width: 780px; padding: 1.2rem 1rem 2rem;}
-[data-testid="stHeader"] {background: transparent;}
-[data-testid="stSidebar"] {border-right: 1px solid color-mix(in srgb, currentColor 10%, transparent);}
-[data-testid="stVerticalBlock"] {gap: .55rem;}
-[data-testid="stTabs"] [data-baseweb="tab-list"] {gap: .75rem;}
-[data-testid="stTabs"] [data-baseweb="tab"] {font-size: .9rem; font-weight: 650; padding: .65rem .35rem;}
-.app-brand {font-size: 1.55rem; font-weight: 750; letter-spacing: -.055em; line-height: 1.2;}
-.app-kicker {font-size: .7rem; letter-spacing: .16em; font-weight: 650; opacity: .65; margin-bottom: .3rem;}
-.app-description {font-size: .8rem; opacity: .7; margin-top: .3rem;}
-.video-card {padding: .25rem 0 .15rem;}
-.video-row {display:flex; align-items:flex-start; gap: .85rem; color:inherit !important; text-decoration:none !important;}
-.video-thumb-wrap {flex:0 0 148px; width:148px;}
-.video-thumb {display:block; width:100%; aspect-ratio:16/9; object-fit:cover; border-radius:12px; background:color-mix(in srgb,currentColor 8%,transparent);}
-.video-meta {flex:1; min-width:0; padding-top:2px;}
-.video-title {margin:0 0 .4rem !important; font-size:.94rem; font-weight:650; line-height:1.4; color:inherit; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden;}
-.video-sub {margin:0 !important; font-size:.75rem; line-height:1.4; opacity:.68;}
-.video-row:hover .video-title {text-decoration:underline; text-underline-offset:3px;}
-.stButton > button {border-radius:10px; min-height:2.25rem; font-weight:550;}
-[data-testid="stVerticalBlockBorderWrapper"] {border-radius:16px;}
+.block-container {max-width:780px; padding:4.1rem .75rem 2rem !important;}
+[data-testid="stHeader"] {background:var(--background-color, inherit);}
+[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] {gap:.45rem;}
+[data-testid="stTabs"] [data-baseweb="tab-list"] {gap:.6rem;}
+[data-testid="stTabs"] [data-baseweb="tab"] {font-size:.82rem; padding:.4rem .25rem;}
+.app-brand {font-size:1.35rem; font-weight:750; letter-spacing:-.04em; line-height:1.25; margin-bottom:.15rem;}
+.video-card {padding:.45rem 0 .1rem; border-top:1px solid color-mix(in srgb,currentColor 13%,transparent);}
+.video-row {display:flex; align-items:flex-start; gap:.6rem; color:inherit !important; text-decoration:none !important;}
+.video-thumb-wrap {flex:0 0 132px; width:132px;}
+.video-thumb {display:block; width:100%; aspect-ratio:16/9; object-fit:cover; border-radius:9px;}
+.video-meta {flex:1; min-width:0;}
+.video-card .video-title {margin:0 0 .2rem !important; font-size:.85rem !important; font-weight:650; line-height:1.3 !important; color:inherit; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere;}
+.video-card .video-sub {margin:0 !important; font-size:.69rem !important; line-height:1.25 !important; opacity:.7; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+.stButton > button {border-radius:9px;}
+[class*="st-key-video_actions_"] [data-testid="stHorizontalBlock"] {display:flex !important; flex-direction:row !important; flex-wrap:nowrap !important; gap:.4rem !important;}
+[class*="st-key-video_actions_"] [data-testid="stColumn"] {flex:1 1 0 !important; width:0 !important; min-width:0 !important;}
+[class*="st-key-video_actions_"] .stButton > button {min-height:2rem !important; padding:.15rem .35rem !important; font-size:.73rem !important; border-radius:8px;}
+[class*="st-key-video_actions_"] .stButton > button p {font-size:.73rem !important; line-height:1.2 !important;}
 @media(max-width:480px) {
-.block-container {padding: .85rem .65rem 1.5rem;}
-.video-thumb-wrap {flex-basis:116px; width:116px;}
-.video-row {gap:.65rem;}
-.video-title {font-size:.85rem;}
-.video-sub {font-size:.7rem;}
-.stButton > button {font-size:.8rem; min-height:2.5rem;}
+.block-container {padding:4rem .65rem 2rem !important;}
+.video-thumb-wrap {flex-basis:112px; width:112px;}
+.video-card .video-title {font-size:.82rem !important;}
 }
 </style>
 """
@@ -60,12 +56,7 @@ def inject_compact_ui_styles() -> None:
 
 
 inject_compact_ui_styles()
-st.markdown(
-    '<div class="app-kicker">YOUR VIDEO SPACE</div>'
-    '<div class="app-brand">Noise-less YouTube</div>'
-    '<div class="app-description">好きなチャンネルだけ。自分のペースで。</div>',
-    unsafe_allow_html=True,
-)
+st.markdown('<div class="app-brand">Noise-less YouTube</div>', unsafe_allow_html=True)
 
 def channel_rss_url(channel_id: str, exclude_shorts: bool) -> str:
     """チャンネルのRSS URLを返す。exclude_shorts 時は長尺動画のみ（UULF プレイリスト）。"""
@@ -208,7 +199,7 @@ def render_video_card_html(video: dict) -> None:
     thumb_url = html.escape(thumb_url, quote=True)
 
     pub_time = format_published(video.get("published"))
-    subtitle = f"{author} · {pub_time}" if pub_time else author
+    subtitle = author
 
     st.markdown(
         f"""
@@ -219,7 +210,8 @@ def render_video_card_html(video: dict) -> None:
                 </div>
                 <div class="video-meta">
                     <p class="video-title">{title}</p>
-                    <p class="video-sub">{subtitle}</p>
+                    <p class="video-sub" title="{html.escape(video['author'], quote=True)}">{subtitle}</p>
+                    <p class="video-sub">{pub_time}</p>
                 </div>
             </a>
         </div>
@@ -244,10 +236,10 @@ def render_video_card(
     if show_remove_btn:
         actions.append(("rm", "解除", None))
 
-    with st.container(border=True):
-        render_video_card_html(video)
-        if not actions:
-            return
+    render_video_card_html(video)
+    if not actions:
+        return
+    with st.container(key=f"video_actions_{prefix}_{video['video_id']}"):
         btn_cols = st.columns(len(actions), gap="small")
         vid = video["video_id"]
         for col, (action_key, label, status) in zip(btn_cols, actions):
@@ -268,7 +260,7 @@ def render_video_card(
 conn = st.connection("gsheets", type=GSheetsConnection)
 
 # 1. データの読み込み（手動更新時はシートも再取得）
-manual_refresh = st.button("↻ 最新の動画を取得", key="refresh_timeline")
+manual_refresh = st.button("↻ 更新", key="refresh_timeline")
 try:
     df = load_sheet_snapshot(conn, None, CHANNEL_COLUMNS, force=manual_refresh)
     video_states = load_sheet_snapshot(conn, VIDEOS_WS, VIDEO_STATE_COLUMNS, force=manual_refresh)
