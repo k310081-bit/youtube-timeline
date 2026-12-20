@@ -24,104 +24,32 @@ VIDEO_STATE_COLUMNS = ["video_id", "status", "title", "link", "author", "updated
 
 COMPACT_UI_CSS = """
 <style>
-.block-container {
-    padding-top: 0.75rem;
-    padding-bottom: 0.5rem;
-    padding-left: max(0.5rem, env(safe-area-inset-left));
-    padding-right: max(0.5rem, env(safe-area-inset-right));
-    max-width: 100%;
-}
-h1 {
-    font-size: 1.2rem !important;
-    font-weight: 700 !important;
-    margin-bottom: 0.35rem !important;
-    padding-bottom: 0 !important;
-}
-[data-testid="stTabs"] [data-baseweb="tab-list"] {
-    gap: 0.25rem;
-}
-[data-testid="stTabs"] [data-baseweb="tab"] {
-    padding: 0.35rem 0.5rem;
-    font-size: 0.82rem;
-}
-[data-testid="stCaptionContainer"] p {
-    font-size: 0.75rem;
-    margin-bottom: 0.25rem;
-}
-[data-testid="stVerticalBlock"] > div {
-    gap: 0.2rem;
-}
-[data-testid="stMarkdownContainer"] p,
-[data-testid="stMarkdownContainer"] div {
-    margin-bottom: 0;
-}
-.video-card {
-    margin: 0;
-    padding: 6px 0;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.08);
-}
-.video-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    text-decoration: none;
-    color: inherit;
-}
-.video-row:hover .video-title {
-    color: #065fd4;
-}
-.video-thumb-wrap {
-    flex: 0 0 112px;
-    width: 112px;
-}
-.video-thumb {
-    display: block;
-    width: 100%;
-    aspect-ratio: 16 / 9;
-    object-fit: cover;
-    border-radius: 6px;
-    background: #ececec;
-}
-.video-meta {
-    flex: 1;
-    min-width: 0;
-    padding-top: 1px;
-}
-.video-title {
-    margin: 0 0 3px 0;
-    font-size: 0.84rem;
-    font-weight: 600;
-    line-height: 1.25;
-    color: #0f0f0f;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-}
-.video-sub {
-    margin: 0;
-    font-size: 0.72rem;
-    line-height: 1.2;
-    color: #606060;
-}
-div[data-testid="column"] .stButton > button {
-    min-height: 1.55rem;
-    padding: 0.1rem 0.35rem;
-    font-size: 0.68rem;
-    line-height: 1.1;
-    border-radius: 999px;
-}
-@media (max-width: 480px) {
-    .video-thumb-wrap {
-        flex-basis: 104px;
-        width: 104px;
-    }
-    .video-title {
-        font-size: 0.8rem;
-    }
-    .video-sub {
-        font-size: 0.68rem;
-    }
+.block-container {max-width: 780px; padding: 1.2rem 1rem 2rem;}
+[data-testid="stHeader"] {background: transparent;}
+[data-testid="stSidebar"] {border-right: 1px solid color-mix(in srgb, currentColor 10%, transparent);}
+[data-testid="stVerticalBlock"] {gap: .55rem;}
+[data-testid="stTabs"] [data-baseweb="tab-list"] {gap: .75rem;}
+[data-testid="stTabs"] [data-baseweb="tab"] {font-size: .9rem; font-weight: 650; padding: .65rem .35rem;}
+.app-brand {font-size: 1.55rem; font-weight: 750; letter-spacing: -.055em; line-height: 1.2;}
+.app-kicker {font-size: .7rem; letter-spacing: .16em; font-weight: 650; opacity: .65; margin-bottom: .3rem;}
+.app-description {font-size: .8rem; opacity: .7; margin-top: .3rem;}
+.video-card {padding: .25rem 0 .15rem;}
+.video-row {display:flex; align-items:flex-start; gap: .85rem; color:inherit !important; text-decoration:none !important;}
+.video-thumb-wrap {flex:0 0 148px; width:148px;}
+.video-thumb {display:block; width:100%; aspect-ratio:16/9; object-fit:cover; border-radius:12px; background:color-mix(in srgb,currentColor 8%,transparent);}
+.video-meta {flex:1; min-width:0; padding-top:2px;}
+.video-title {margin:0 0 .4rem !important; font-size:.94rem; font-weight:650; line-height:1.4; color:inherit; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden;}
+.video-sub {margin:0 !important; font-size:.75rem; line-height:1.4; opacity:.68;}
+.video-row:hover .video-title {text-decoration:underline; text-underline-offset:3px;}
+.stButton > button {border-radius:10px; min-height:2.25rem; font-weight:550;}
+[data-testid="stVerticalBlockBorderWrapper"] {border-radius:16px;}
+@media(max-width:480px) {
+.block-container {padding: .85rem .65rem 1.5rem;}
+.video-thumb-wrap {flex-basis:116px; width:116px;}
+.video-row {gap:.65rem;}
+.video-title {font-size:.85rem;}
+.video-sub {font-size:.7rem;}
+.stButton > button {font-size:.8rem; min-height:2.5rem;}
 }
 </style>
 """
@@ -132,7 +60,12 @@ def inject_compact_ui_styles() -> None:
 
 
 inject_compact_ui_styles()
-st.title("📺 自分だけの静かなタイムライン")
+st.markdown(
+    '<div class="app-kicker">YOUR VIDEO SPACE</div>'
+    '<div class="app-brand">Noise-less YouTube</div>'
+    '<div class="app-description">好きなチャンネルだけ。自分のペースで。</div>',
+    unsafe_allow_html=True,
+)
 
 def channel_rss_url(channel_id: str, exclude_shorts: bool) -> str:
     """チャンネルのRSS URLを返す。exclude_shorts 時は長尺動画のみ（UULF プレイリスト）。"""
@@ -303,8 +236,6 @@ def render_video_card(
     show_watched_btn: bool = True,
     show_remove_btn: bool = False,
 ) -> None:
-    render_video_card_html(video)
-
     actions = []
     if show_watch_later_btn:
         actions.append(("wl", "あとで見る", STATUS_WATCH_LATER))
@@ -313,17 +244,15 @@ def render_video_card(
     if show_remove_btn:
         actions.append(("rm", "解除", None))
 
-    if not actions:
-        return
-
-    _, btn_area = st.columns([1.05, 2.45], gap="small")
-    with btn_area:
+    with st.container(border=True):
+        render_video_card_html(video)
+        if not actions:
+            return
         btn_cols = st.columns(len(actions), gap="small")
         vid = video["video_id"]
-
         for col, (action_key, label, status) in zip(btn_cols, actions):
             with col:
-                if st.button(label, key=f"{prefix}_{action_key}_{vid}"):
+                if st.button(label, key=f"{prefix}_{action_key}_{vid}", use_container_width=True):
                     try:
                         if status is None:
                             remove_video_status(conn, vid)
@@ -339,7 +268,7 @@ def render_video_card(
 conn = st.connection("gsheets", type=GSheetsConnection)
 
 # 1. データの読み込み（手動更新時はシートも再取得）
-manual_refresh = st.button("🔄 更新", key="refresh_timeline")
+manual_refresh = st.button("↻ 最新の動画を取得", key="refresh_timeline")
 try:
     df = load_sheet_snapshot(conn, None, CHANNEL_COLUMNS, force=manual_refresh)
     video_states = load_sheet_snapshot(conn, VIDEOS_WS, VIDEO_STATE_COLUMNS, force=manual_refresh)
