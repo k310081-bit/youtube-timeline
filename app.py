@@ -47,6 +47,19 @@ COMPACT_UI_CSS = """
 .video-thumb-wrap {flex-basis:112px; width:112px;}
 .video-card .video-title {font-size:.82rem !important;}
 }
+
+/* Follow the active Streamlit theme, including its native dark mode. */
+.app-brand, .video-card, .video-card .video-row,
+.video-card .video-meta, .video-card .video-title, .video-card .video-sub {
+    color: var(--text-color, inherit) !important;
+}
+.video-card {border-top-color: color-mix(in srgb, var(--text-color, currentColor) 13%, transparent);}
+@media (prefers-color-scheme: dark) {
+    .app-brand, .video-card, .video-card .video-row,
+    .video-card .video-meta, .video-card .video-title, .video-card .video-sub {
+        color: var(--text-color, #f1f3f5) !important;
+    }
+}
 </style>
 """
 
