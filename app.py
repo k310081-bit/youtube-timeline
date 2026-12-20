@@ -7,6 +7,13 @@ import html
 import requests
 import re
 import pandas as pd
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic
+
+RSS_CACHE_SECONDS = 600
+RSS_MAX_WORKERS = 8
+SHEET_CACHE_SECONDS = 60
+CHANNEL_COLUMNS = ["name", "id"]
 
 st.set_page_config(page_title="Noise-less YouTube", layout="wide")
 
@@ -127,12 +134,6 @@ def inject_compact_ui_styles() -> None:
 inject_compact_ui_styles()
 st.title("📺 自分だけの静かなタイムライン")
 
-VIDEOS_WS = "videos"
-STATUS_WATCH_LATER = "watch_later"
-STATUS_WATCHED = "watched"
-VIDEO_STATE_COLUMNS = ["video_id", "status", "title", "link", "author", "updated_at"]
-
-
 def channel_rss_url(channel_id: str, exclude_shorts: bool) -> str:
     """チャンネルのRSS URLを返す。exclude_shorts 時は長尺動画のみ（UULF プレイリスト）。"""
     if exclude_shorts:
@@ -146,27 +147,53 @@ def extract_video_id(link: str) -> str | None:
     return match.group(1) if match else None
 
 
-def ensure_videos_worksheet(conn) -> None:
-    """videos シートが無ければヘッダー付きで自動作成する。"""
+def read_sheet(conn, worksheet: str | None, columns: list[str]) -> pd.DataFrame:
+    """シートを一度だけ読み込む。動画シートは初回のみ作成。"""
     try:
-        conn.read(worksheet=VIDEOS_WS, ttl=0)
+        if worksheet is None:
+            df = conn.read(ttl=0)
+        else:
+            df = conn.read(worksheet=worksheet, ttl=0)
     except WorksheetNotFound:
-        empty = pd.DataFrame(columns=VIDEO_STATE_COLUMNS)
-        conn.create(worksheet=VIDEOS_WS, data=empty)
+        if worksheet != VIDEOS_WS:
+            raise
+        df = pd.DataFrame(columns=columns)
+        conn.create(worksheet=worksheet, data=df)
+    if df.empty:
+        return pd.DataFrame(columns=columns)
+    if not set(columns).issubset(df.columns):
+        raise ValueError("スプレッドシートの必要な列がありません。")
+    return df
 
 
-def load_video_states(conn) -> pd.DataFrame:
-    ensure_videos_worksheet(conn)
+def load_sheet_snapshot(conn, worksheet: str | None, columns: list[str], *, force=False) -> pd.DataFrame:
+    """閲覧時はセッション内で短時間再利用し、操作による再実行を軽くする。"""
+    snapshots = st.session_state.setdefault("sheet_snapshots", {})
+    key = worksheet or "channels"
+    saved = snapshots.get(key)
+    if not force and saved and monotonic() - saved[0] < SHEET_CACHE_SECONDS:
+        return saved[1].copy(deep=True)
+    df = read_sheet(conn, worksheet, columns)
+    snapshots[key] = (monotonic(), df.copy(deep=True))
+    return df
+
+
+def save_sheet_snapshot(conn, worksheet: str | None, df: pd.DataFrame) -> None:
+    """保存成功後のみキャッシュを更新し、次の再実行で即座に反映する。"""
+    snapshots = st.session_state.setdefault("sheet_snapshots", {})
+    key = worksheet or "channels"
     try:
-        df = conn.read(worksheet=VIDEOS_WS, ttl=0)
-        if df.empty or "video_id" not in df.columns:
-            return pd.DataFrame(columns=VIDEO_STATE_COLUMNS)
-        return df
-    except WorksheetNotFound:
-        return pd.DataFrame(columns=VIDEO_STATE_COLUMNS)
+        if worksheet is None:
+            conn.update(data=df)
+        else:
+            conn.update(data=df, worksheet=worksheet)
+    except Exception:
+        snapshots.pop(key, None)
+        raise
+    snapshots[key] = (monotonic(), df.copy(deep=True))
 
 
-def set_video_status(conn, states_df: pd.DataFrame, video: dict, status: str) -> None:
+def set_video_status(conn, video: dict, status: str) -> None:
     video_id = video.get("video_id") or extract_video_id(video["link"])
     if not video_id:
         return
@@ -179,16 +206,59 @@ def set_video_status(conn, states_df: pd.DataFrame, video: dict, status: str) ->
         "author": video["author"],
         "updated_at": datetime.now().strftime("%Y/%m/%d %H:%M"),
     }
+    # 別のセッションでの更新を極力失わないよう、書き込み前には最新を読む。
+    states_df = load_sheet_snapshot(conn, VIDEOS_WS, VIDEO_STATE_COLUMNS, force=True)
     states_df = states_df[states_df["video_id"] != video_id]
     states_df = pd.concat([states_df, pd.DataFrame([row])], ignore_index=True)
-    ensure_videos_worksheet(conn)
-    conn.update(data=states_df, worksheet=VIDEOS_WS)
+    save_sheet_snapshot(conn, VIDEOS_WS, states_df)
 
 
-def remove_video_status(conn, states_df: pd.DataFrame, video_id: str) -> None:
+def remove_video_status(conn, video_id: str) -> None:
+    states_df = load_sheet_snapshot(conn, VIDEOS_WS, VIDEO_STATE_COLUMNS, force=True)
     states_df = states_df[states_df["video_id"] != video_id].reset_index(drop=True)
-    ensure_videos_worksheet(conn)
-    conn.update(data=states_df, worksheet=VIDEOS_WS)
+    save_sheet_snapshot(conn, VIDEOS_WS, states_df)
+
+
+def fetch_channel_feed(channel_id: str, exclude_shorts: bool) -> dict:
+    """ワーカースレッド内では Streamlit やスプレッドシートを操作しない。"""
+    try:
+        response = requests.get(channel_rss_url(channel_id, exclude_shorts), timeout=(3.05, 10))
+        response.raise_for_status()
+        feed = feedparser.parse(response.content)
+        title = feed.feed.get("title", "")
+        if not title and not feed.entries:
+            raise ValueError("RSSの内容を確認できません")
+        videos = []
+        for entry in feed.entries:
+            link = entry.get("link", "")
+            video_id = extract_video_id(link)
+            if not video_id:
+                continue
+            thumbnails = entry.get("media_thumbnail") or []
+            videos.append({
+                "video_id": video_id,
+                "title": entry.get("title", ""),
+                "link": link,
+                "author": entry.get("author", title),
+                "published": entry.get("published_parsed"),
+                "thumbnail": thumbnails[0].get("url") if thumbnails else None,
+            })
+        return {"title": title, "videos": videos, "error": False}
+    except Exception:
+        return {"title": "", "videos": [], "error": True}
+
+
+@st.cache_data(ttl=RSS_CACHE_SECONDS, max_entries=128, show_spinner=False)
+def fetch_feed_batch(channel_ids: tuple[str, ...], exclude_shorts: bool) -> dict:
+    """チャンネル集合・Shorts設定単位で取得結果を10分間キャッシュ。"""
+    if not channel_ids:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(RSS_MAX_WORKERS, len(channel_ids))) as executor:
+        feeds = executor.map(
+            lambda channel_id: fetch_channel_feed(channel_id, exclude_shorts),
+            channel_ids,
+        )
+        return dict(zip(channel_ids, feeds))
 
 
 def format_published(published) -> str:
@@ -254,25 +324,28 @@ def render_video_card(
         for col, (action_key, label, status) in zip(btn_cols, actions):
             with col:
                 if st.button(label, key=f"{prefix}_{action_key}_{vid}"):
-                    if status is None:
-                        remove_video_status(conn, video_states, vid)
+                    try:
+                        if status is None:
+                            remove_video_status(conn, vid)
+                        else:
+                            set_video_status(conn, video, status)
+                    except Exception:
+                        st.error("保存に失敗しました。再度お試しください。")
                     else:
-                        set_video_status(conn, video_states, video, status)
-                    st.rerun()
+                        st.rerun()
 
 
 # Googleスプレッドシートへのコネクションを確立
 conn = st.connection("gsheets", type=GSheetsConnection)
 
-# 1. データの読み込み（キャッシュをクリアして常に最新を取得）
+# 1. データの読み込み（手動更新時はシートも再取得）
+manual_refresh = st.button("🔄 更新", key="refresh_timeline")
 try:
-    df = conn.read(ttl=0)
-    if df.empty or "id" not in df.columns:
-        df = pd.DataFrame(columns=["name", "id"])
+    df = load_sheet_snapshot(conn, None, CHANNEL_COLUMNS, force=manual_refresh)
+    video_states = load_sheet_snapshot(conn, VIDEOS_WS, VIDEO_STATE_COLUMNS, force=manual_refresh)
 except Exception:
-    df = pd.DataFrame(columns=["name", "id"])
-
-video_states = load_video_states(conn)
+    st.error("スプレッドシートを読み込めませんでした。「更新」で再試行してください。")
+    st.stop()
 watched_ids = set(video_states.loc[video_states["status"] == STATUS_WATCHED, "video_id"])
 watch_later_ids = set(video_states.loc[video_states["status"] == STATUS_WATCH_LATER, "video_id"])
 
@@ -297,16 +370,18 @@ with st.sidebar:
     if st.button("登録"):
         if new_url:
             try:
-                res = requests.get(new_url)
+                res = requests.get(new_url, timeout=(3.05, 10))
+                res.raise_for_status()
                 match = re.search(r'(?:"channelId":"|/channel/)(UC[\w-]{22})', res.text)
 
                 if match:
                     channel_id = match.group(1)
 
-                    if channel_id not in df["id"].values:
+                    latest = load_sheet_snapshot(conn, None, CHANNEL_COLUMNS, force=True)
+                    if channel_id not in latest["id"].values:
                         new_row = pd.DataFrame([{"name": "新規追加チャンネル", "id": channel_id}])
-                        df = pd.concat([df, new_row], ignore_index=True)
-                        conn.update(data=df)
+                        latest = pd.concat([latest, new_row], ignore_index=True)
+                        save_sheet_snapshot(conn, None, latest)
                         st.success("スプレッドシートにチャンネルを追加しました！")
                         st.rerun()
                     else:
@@ -324,42 +399,61 @@ with st.sidebar:
         col1, col2 = st.columns([3, 1])
         col1.write(f"・ {row['name']}")
         if col2.button("解除", key=f"del_{i}"):
-            df = df.drop(i).reset_index(drop=True)
-            conn.update(data=df)
-            st.rerun()
+            try:
+                latest = load_sheet_snapshot(conn, None, CHANNEL_COLUMNS, force=True)
+                latest = latest[latest["id"] != row["id"]].reset_index(drop=True)
+                save_sheet_snapshot(conn, None, latest)
+            except Exception:
+                st.error("チャンネルの解除に失敗しました。")
+            else:
+                st.rerun()
 
 # 2. タイムラインの取得と結合
 all_videos = []
+channel_ids = tuple(sorted(set(df["id"].dropna().astype(str))))
+if manual_refresh:
+    fetch_feed_batch.clear(channel_ids, exclude_shorts)
+with st.spinner("動画を取得中…"):
+    feeds = fetch_feed_batch(channel_ids, exclude_shorts)
 
-for i, row in df.iterrows():
-    rss_url = channel_rss_url(row["id"], exclude_shorts)
-    feed = feedparser.parse(rss_url)
+failed_channels = []
+pending_names = {}
+for _, row in df.iterrows():
+    channel_id = str(row["id"])
+    feed = feeds.get(channel_id)
+    if feed is None or feed["error"]:
+        failed_channels.append(str(row["name"]))
+        continue
+    if row["name"] == "新規追加チャンネル" and feed["title"]:
+        pending_names[channel_id] = feed["title"]
+    all_videos.extend(feed["videos"])
 
-    if row["name"] == "新規追加チャンネル" and feed.feed.get("title"):
-        df.at[i, "name"] = feed.feed.title
-        conn.update(data=df)
-        st.rerun()
+# 新規チャンネルの名称更新は、全件まとめて最大1回の書き込み。
+if pending_names:
+    try:
+        latest = load_sheet_snapshot(conn, None, CHANNEL_COLUMNS, force=True)
+        changed = False
+        for i, row in latest.iterrows():
+            if row["name"] == "新規追加チャンネル" and str(row["id"]) in pending_names:
+                latest.at[i, "name"] = pending_names[str(row["id"])]
+                changed = True
+        if changed:
+            save_sheet_snapshot(conn, None, latest)
+    except Exception:
+        st.warning("チャンネル名を更新できませんでした。")
+    else:
+        if changed:
+            st.rerun()
 
-    for entry in feed.entries:
-        video_id = extract_video_id(entry.link)
-        if not video_id:
-            continue
-
-        all_videos.append({
-            "video_id": video_id,
-            "title": entry.title,
-            "link": entry.link,
-            "author": entry.author,
-            "published": entry.published_parsed,
-            "thumbnail": entry.media_thumbnail[0]["url"] if "media_thumbnail" in entry else None,
-        })
+if failed_channels:
+    st.warning(f"{len(failed_channels)}件のチャンネルを取得できませんでした。「更新」で再試行できます。")
 
 timeline_videos = [
     v for v in all_videos
     if v["video_id"] not in watch_later_ids
     and (not hide_watched or v["video_id"] not in watched_ids)
 ]
-timeline_videos.sort(key=lambda x: x["published"], reverse=True)
+timeline_videos.sort(key=lambda x: x["published"] or (), reverse=True)
 
 watch_later_rows = video_states[video_states["status"] == STATUS_WATCH_LATER].copy()
 if not watch_later_rows.empty:
@@ -382,7 +476,10 @@ else:
                 for video in timeline_videos:
                     render_video_card(video, prefix="tl")
             else:
-                st.info("表示する動画がありません。すべて視聴済みか、あとで見るに追加済みです。")
+                if failed_channels:
+                    st.info("取得できたチャンネルに表示対象の動画がありません。")
+                else:
+                    st.info("表示する動画がありません。すべて視聴済みか、あとで見るに追加済みです。")
         else:
             st.info("サイドバーからチャンネルを登録してください。")
 
@@ -405,3 +502,4 @@ else:
                     show_watch_later_btn=False,
                     show_remove_btn=True,
                 )
+
